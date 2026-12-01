@@ -188,7 +188,7 @@
       {
         name:"YYYY-MM-DD HH:mm:ss",
         re:/\b(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?)\b/,
-        parse:s => { const d = new Date(s.replace(",", "T")); return Number.isNaN(d.getTime()) ? null : d.getTime(); }
+        parse:s => { const d = new Date(s.replace(" ", "T").replace(",", ".")); return Number.isNaN(d.getTime()) ? null : d.getTime(); }
       },
       {
         name:"HH:mm:ss.SSS",
@@ -218,7 +218,9 @@
       let count=0, first=null;
       for (const line of sample) {
         const m=line.match(c.re);
-        if(m) { count++; if(first===null) first=m[1]; }
+        // Count only matches the parser can actually turn into a time, so a
+        // format whose values are all invalid (e.g. month 13) cannot win.
+        if(m && c.parse(m[1]) !== null) { count++; if(first===null) first=m[1]; }
       }
       if(!best || count > best.count) best={...c,count,first};
     }
@@ -227,15 +229,28 @@
   }
 
   function detectLevel(text) {
-    if (/\b(?:FATAL|ERROR|ERR|EXCEPTION)\b/i.test(text)) return "ERROR";
-    if (/\b(?:WARN|WARNING)\b/i.test(text)) return "WARN";
-    if (/\b(?:DEBUG|TRACE)\b/i.test(text)) return "DEBUG";
-    if (/\b(?:INFO|INFORMATION)\b/i.test(text)) return "INFO";
-    return "";
+    // Prefer an explicit level token near the start of the line (bracketed,
+    // colon-terminated, or upper-case forms used by common log formats).
+    // Plain prose words ("Error handling succeeded", "exception was caught")
+    // must not turn a normal line into an error, so the whole-line fallback
+    // only accepts upper-case severe tokens.
+    const head = text.slice(0, 64);
+    const m = head.match(/\[(FATAL|ERROR|ERR|EXCEPTION|WARN|WARNING|DEBUG|TRACE|INFO|INFORMATION)\]/i)
+      || head.match(/\b(FATAL|ERROR|ERR|EXCEPTION|WARN|WARNING|DEBUG|TRACE|INFO|INFORMATION)(?:\s*[:|]|\s+-\s)/i)
+      || head.match(/\b(FATAL|ERROR|ERR|EXCEPTION|WARN|WARNING|DEBUG|TRACE|INFO|INFORMATION)\b/)
+      || text.match(/\b(FATAL|ERROR|WARN)\b/);
+    if (!m) return "";
+    const word = m[1].toUpperCase();
+    if (word === "WARN" || word === "WARNING") return "WARN";
+    if (word === "DEBUG" || word === "TRACE") return "DEBUG";
+    if (word === "INFO" || word === "INFORMATION") return "INFO";
+    return "ERROR";
   }
 
   function parseRows(text) {
     const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
+    // A trailing newline terminates the last line; it does not add a new one.
+    if (lines.length && lines[lines.length - 1] === "") lines.pop();
     state.timestamp = detectTimestamp(lines);
     const parser = state.timestamp.parser;
     const raw = lines.map((text, i) => {
@@ -244,7 +259,7 @@
         const m=text.match(parser.re);
         if(m) { timestampText=m[1]; timestamp=parser.parse(timestampText); }
       }
-      return { line:i+1, text, timestamp, timestampText, level:detectLevel(text), duration:null };
+      return { line:i+1, text, timestamp, timestampText, level:detectLevel(text), duration:null, filterTimestamp:null };
     });
     let previous = null;
     for (const row of raw) {
@@ -254,6 +269,9 @@
         row.duration = d >= 0 ? d : null;
       }
       if (row.timestamp != null) previous=row.timestamp;
+      // Continuation lines (stack traces, multi-line messages) belong to the
+      // preceding entry, so range filtering judges them by its timestamp.
+      row.filterTimestamp = row.timestamp != null ? row.timestamp : previous;
     }
     return raw;
   }
@@ -360,8 +378,9 @@
 
   function applyFilters() {
     const searchTerms=getSearchTerms();
-    const slowValue=Number(els.slowThreshold.value);
-    const slow=Number.isFinite(slowValue)&&slowValue>=0?slowValue:1000;
+    const slowRaw=String(els.slowThreshold.value ?? "").trim();
+    const slowValue=Number(slowRaw);
+    const slow=slowRaw!==""&&Number.isFinite(slowValue)&&slowValue>=1?Math.floor(slowValue):1000;
     state.slowThreshold=slow;
     // Keyword filtering defines the investigation set. Category filters select targets;
     // surrounding rows are taken only from that keyword-filtered set.
@@ -381,9 +400,9 @@
       ? []
       : state.rows.filter(r => {
           if (!hasTimestampRange) return true;
-          if (r.timestamp === null || r.timestamp === undefined) return false;
-          if (crossesMidnight) return r.timestamp >= from || r.timestamp <= to;
-          return (from === null || r.timestamp >= from) && (to === null || r.timestamp <= to);
+          if (r.filterTimestamp === null || r.filterTimestamp === undefined) return false;
+          if (crossesMidnight) return r.filterTimestamp >= from || r.filterTimestamp <= to;
+          return (from === null || r.filterTimestamp >= from) && (to === null || r.filterTimestamp <= to);
         });
     const keywordRows=searchTerms.length?timestampRows.filter(r=>messageMatches(r.text,searchTerms)):timestampRows;
     const anyCategory=els.filterError.checked||els.filterWarning.checked||els.filterSlow.checked;
@@ -395,7 +414,7 @@
     });
     const mode=els.contextMode?els.contextMode.value:"target";
     const rawCount=els.contextCount?Number(els.contextCount.value):1;
-    const count=mode==="target"?0:(Number.isFinite(rawCount)?Math.max(1,Math.min(1000,Math.floor(rawCount))):1);
+    const count=mode==="target"?0:(Number.isFinite(rawCount)?Math.max(0,Math.min(1000,Math.floor(rawCount))):1);
     let rows;
     if(mode==="target") rows=targetRows.slice();
     else {
@@ -415,7 +434,7 @@
       if(sort==="duration-asc")return(a.duration??Infinity)-(b.duration??Infinity);
       if(sort==="timestamp-asc")return(a.timestamp??Infinity)-(b.timestamp??Infinity);
       if(sort==="timestamp-desc")return(b.timestamp??-Infinity)-(a.timestamp??-Infinity);
-      if(sort==="level")return a.level.localeCompare(b.level)||a.line-b.line;
+      if(sort==="level"){const rank={"ERROR":0,"WARN":1,"INFO":2,"DEBUG":3};return (rank[a.level]??4)-(rank[b.level]??4)||a.line-b.line;}
       return a.line-b.line;
     });
     state.filtered=rows; render(); updateStats(); updateStatus();
@@ -431,9 +450,13 @@
     if (Number.isNaN(d.getTime())) return row.timestampText || "—";
     if(mode==="iso") return d.toISOString();
     if(mode==="epoch") return String(d.getTime());
-    const y=d.getFullYear();
-    const mo=pad2(d.getMonth()+1),day=pad2(d.getDate());
-    const h=pad2(d.getHours()),mi=pad2(d.getMinutes()),se=pad2(d.getSeconds()),ms=pad3(d.getMilliseconds());
+    // Time-only logs are stored as UTC epochs (see the HH:mm:ss.SSS parser),
+    // so they must be formatted with UTC getters or the displayed time
+    // shifts by the local timezone offset.
+    const timeOnly = state.timestamp.type === "HH:mm:ss.SSS";
+    const y=timeOnly?d.getUTCFullYear():d.getFullYear();
+    const mo=pad2((timeOnly?d.getUTCMonth():d.getMonth())+1),day=pad2(timeOnly?d.getUTCDate():d.getDate());
+    const h=pad2(timeOnly?d.getUTCHours():d.getHours()),mi=pad2(timeOnly?d.getUTCMinutes():d.getMinutes()),se=pad2(timeOnly?d.getUTCSeconds():d.getSeconds()),ms=pad3(timeOnly?d.getUTCMilliseconds():d.getMilliseconds());
     if(mode==="date")return `${y}-${mo}-${day}`;
     if(mode==="time")return `${h}:${mi}:${se}.${ms}`;
     return mode==="slash"?`${y}/${mo}/${day} ${h}:${mi}:${se}.${ms}`:`${y}-${mo}-${day} ${h}:${mi}:${se}.${ms}`;
@@ -471,7 +494,6 @@
     }
     els.logBody.replaceChildren(frag);
     els.resultCount.textContent=`${state.filtered.length.toLocaleString()} rows`;
-    if(state.filtered.length>maxRows) els.statusText.textContent=`Showing first ${maxRows.toLocaleString()} rows of ${state.filtered.length.toLocaleString()} results`;
   }
 
   function updateStats() {
@@ -490,7 +512,10 @@
   }
 
   function updateStatus() {
-    els.statusText.textContent=`${state.rows.length.toLocaleString()} lines · ${state.filtered.length.toLocaleString()} visible`;
+    const maxRows=20000;
+    let text=`${state.rows.length.toLocaleString()} lines · ${state.filtered.length.toLocaleString()} visible`;
+    if (state.filtered.length>maxRows) text+=` · Showing first ${maxRows.toLocaleString()} rows of ${state.filtered.length.toLocaleString()} results`;
+    els.statusText.textContent=text;
   }
 
   function setBusy(busy, message) {
@@ -513,6 +538,13 @@
     els.contextMode.value="target";
     els.contextCount.value="1";
     els.headerSortSelect.value="line";
+  }
+
+  function openFile(file) {
+    const reader = new FileReader();
+    reader.onload = () => { openText(String(reader.result || ""), file.name); };
+    reader.onerror = () => { els.statusText.textContent = state.language === "ja" ? "ファイルを開けませんでした" : "Could not open the file"; };
+    reader.readAsText(file);
   }
 
   async function openText(text,name) {
@@ -557,7 +589,11 @@
   els.copyBtn.addEventListener("click",copyVisibleRows);
 
   function csvEscape(value) {
-    const text=String(value == null ? "" : value);
+    let text=String(value == null ? "" : value);
+    // Spreadsheet applications treat a leading =, +, -, or @ as a formula.
+    // Neutralize it (the Elapsed column itself starts with "+" by design,
+    // and log messages are untrusted input).
+    if (/^[=+\-@\t\r]/.test(text)) text = "'" + text;
     return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
   }
   function exportVisibleCsv() {
@@ -667,6 +703,8 @@
       els.statusText.textContent=state.language==="ja"?`${state.filtered.length.toLocaleString()}行をCSV出力しました`:`Exported ${state.filtered.length.toLocaleString()} rows to CSV`;
     } else if (message.status === "cancelled") {
       els.statusText.textContent=state.language==="ja"?"CSV出力をキャンセルしました":"CSV export cancelled";
+    } else if (message.status === "error") {
+      els.statusText.textContent=state.language==="ja"?"CSV出力に失敗しました":"CSV export failed";
     }
   });
 
